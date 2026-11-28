@@ -107,9 +107,14 @@ def _cached_models() -> Path | None:
     populated cache as unavailable would refuse a machine that is already fully
     capable, which is its own kind of dishonesty.
     """
-    docling_cache = Path.home() / ".cache" / "docling"
-    if docling_cache.is_dir() and any(docling_cache.iterdir()):
-        return docling_cache
+    # `docling-tools models download` writes here. docling does NOT search this folder on
+    # its own: with no `artifacts_path` it resolves HuggingFace repos, so offline it raises
+    # LocalEntryNotFoundError. Returning the bare `~/.cache/docling` made the capability
+    # say available while every PDF conversion failed (2026-11-28). The models folder is
+    # returned so `capability()` can pin it.
+    docling_models = Path.home() / ".cache" / "docling" / "models"
+    if docling_models.is_dir() and any(p.is_dir() for p in docling_models.iterdir()):
+        return docling_models
     hub = Path.home() / ".cache" / "huggingface" / "hub"
     if hub.is_dir() and any(hub.glob("models--docling-project--*")):
         return hub
@@ -240,11 +245,15 @@ def capability() -> DocumentIntelligence:
             ),
         )
 
+    # A docling-tools cache must be pinned as artifacts or docling never reads it; a
+    # HuggingFace hub cache needs no pin, because docling's own offline lookup finds it.
+    hub = Path.home() / ".cache" / "huggingface" / "hub"
+    pinned = arts or (models if models is not None and models != hub else None)
     return DocumentIntelligence(
         available=True,
         version=_installed_version(),
         extensions=exts,
-        artifacts=arts,
+        artifacts=pinned,
         models=models,
         offline_enforced=not _NETWORK_ALLOWED,
     )

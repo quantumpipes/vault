@@ -119,6 +119,51 @@ def test_pack_variable_wins_over_doclings(tmp_path, monkeypatch):
     assert di.artifacts_path() == pack
 
 
+def _home(tmp_path, monkeypatch):
+    monkeypatch.setattr(di.Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.delenv(di.ARTIFACTS_ENV, raising=False)
+    monkeypatch.delenv(di.DOCLING_ARTIFACTS_ENV, raising=False)
+
+
+def test_docling_tools_cache_is_found_as_its_models_folder(tmp_path, monkeypatch):
+    """`docling-tools models download` writes ~/.cache/docling/models/<repo>/."""
+    _home(tmp_path, monkeypatch)
+    models = tmp_path / ".cache" / "docling" / "models"
+    (models / "docling-project--docling-layout-heron").mkdir(parents=True)
+    assert di._cached_models() == models
+
+
+def test_a_docling_cache_with_no_model_folder_is_not_a_cache(tmp_path, monkeypatch):
+    """A stray file under ~/.cache/docling read as 'models present' and failed every PDF."""
+    _home(tmp_path, monkeypatch)
+    (tmp_path / ".cache" / "docling").mkdir(parents=True)
+    (tmp_path / ".cache" / "docling" / "settings.json").write_text("{}")
+    assert di._cached_models() is None
+
+
+def test_capability_pins_the_docling_tools_cache(tmp_path, monkeypatch):
+    """Available must mean convertible: the cache docling cannot find alone is pinned."""
+    pytest.importorskip("docling")
+    _home(tmp_path, monkeypatch)
+    models = tmp_path / ".cache" / "docling" / "models"
+    (models / "docling-project--docling-models").mkdir(parents=True)
+    cap = capability()
+    assert cap.available
+    assert cap.artifacts == models
+
+
+def test_capability_does_not_pin_the_huggingface_hub_cache(tmp_path, monkeypatch):
+    """docling's own offline lookup reads the hub cache; pinning it as artifacts would break that."""
+    pytest.importorskip("docling")
+    _home(tmp_path, monkeypatch)
+    hub = tmp_path / ".cache" / "huggingface" / "hub"
+    (hub / "models--docling-project--docling-models").mkdir(parents=True)
+    cap = capability()
+    assert cap.available
+    assert cap.artifacts is None
+    assert cap.models == hub
+
+
 def test_a_configured_but_missing_artifacts_dir_is_not_accepted(monkeypatch):
     """A path that does not exist is not staging; treating it as such hides the gap."""
     monkeypatch.setenv(di.ARTIFACTS_ENV, "/nonexistent/models")
