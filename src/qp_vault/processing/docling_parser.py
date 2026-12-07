@@ -28,6 +28,7 @@ silently dropped.
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING, Any
 
 from qp_vault.processing.document_intelligence import (
@@ -57,40 +58,107 @@ def supported_extensions() -> frozenset[str]:
     return capability().extensions
 
 
+#: Permitted US-origin / permissive non-PRC OCR backends (AGE-11).
+US_ORIGIN_OCR_ALLOWLIST: frozenset[str] = frozenset({
+    "tesseract",
+    "tesseract_cli",
+    "granite_docling_v2",
+    "nemotron_parse_2",
+    "nemotron_ocr_v2",
+    "ocrmac",
+})
+
+#: Banned PRC-origin OCR backends (e.g. Linux Docling RapidOCR -> Baidu PaddleOCR ONNX).
+BANNED_OCR_ENGINES: frozenset[str] = frozenset({
+    "rapidocr",
+    "rapid_ocr",
+    "paddleocr",
+    "paddle_ocr",
+    "easyocr",
+})
+
+
+def validate_ocr_options(pdf_options: dict[str, Any]) -> None:
+    """Reject banned PRC OCR engines, `OcrAutoOptions` (`auto`), and unallowlisted backends.
+
+    Args:
+        pdf_options: Keyword arguments intended for ``PdfPipelineOptions``.
+
+    Raises:
+        ValueError: If ``ocr_options`` names a banned, empty, auto, or unallowlisted engine.
+    """
+    ocr_opts = pdf_options.get("ocr_options")
+    if ocr_opts is None:
+        return
+    raw_kind = getattr(ocr_opts, "kind", None)
+    kind = str(raw_kind if raw_kind is not None else type(ocr_opts).__name__).strip().lower()
+    if not kind:
+        raise ValueError(
+            "OCR backend kind cannot be empty; specify an explicit US-origin backend: "
+            f"{sorted(US_ORIGIN_OCR_ALLOWLIST)}."
+        )
+    if kind == "auto" or "auto" in type(ocr_opts).__name__.lower():
+        raise ValueError(
+            "OCR backend 'auto' (OcrAutoOptions) is disallowed because Linux Docling can "
+            "dynamically load RapidOCR/PaddleOCR. Specify an explicit allowlisted backend: "
+            f"{sorted(US_ORIGIN_OCR_ALLOWLIST)}."
+        )
+    for banned in BANNED_OCR_ENGINES:
+        if banned in kind:
+            raise ValueError(
+                f"OCR backend {kind!r} is banned by the US-origin supply-chain policy "
+                f"(RapidOCR/PaddleOCR weights forbidden). Use an allowlisted backend: "
+                f"{sorted(US_ORIGIN_OCR_ALLOWLIST)}."
+            )
+    if kind not in US_ORIGIN_OCR_ALLOWLIST:
+        raise ValueError(
+            f"OCR backend {kind!r} is not in US_ORIGIN_OCR_ALLOWLIST: "
+            f"{sorted(US_ORIGIN_OCR_ALLOWLIST)}."
+        )
+
+
+def _strip_rapidocr_default(opts: Any) -> None:
+    """Enforce US-origin OCR allowlist on PdfPipelineOptions (blocks RapidOCR and OcrAutoOptions)."""
+    ocr_opts = getattr(opts, "ocr_options", None)
+    if ocr_opts is None:
+        return
+    raw_kind = getattr(ocr_opts, "kind", None)
+    kind = str(raw_kind if raw_kind is not None else type(ocr_opts).__name__).strip().lower()
+    is_auto = kind == "auto" or "auto" in type(ocr_opts).__name__.lower()
+    if is_auto or kind not in US_ORIGIN_OCR_ALLOWLIST:
+        try:
+            from docling.datamodel.pipeline_options import TesseractCliOcrOptions
+
+            opts.ocr_options = TesseractCliOcrOptions()
+        except ImportError:
+            opts.do_ocr = False
+
+
 def new_converter(**pdf_options: Any) -> Any:
     """Build a FRESH configured `DocumentConverter`, with caller PDF pipeline options.
 
-    For callers that genuinely cannot share one instance. `DocumentConverter` is not
-    proven thread-safe, so a concurrent sweep runs a small pool of instances rather
-    than serialising on a global lock; hyperlocal-hub measured that difference as
-    roughly ten hours on a 3,700-document run.
-
-    Whatever you pass is applied ON TOP of the air-gap configuration, never instead of
-    it: `artifacts_path` is pinned to the staged models and `enable_remote_services` is
-    forced False after your options are applied, so neither can be overridden by
-    accident. Pass what your pipeline actually needs (`do_ocr=False` for deterministic
-    text-layer extraction, for instance) and let this own the rest.
+    Enforces air-gap operation (`enable_remote_services = False`), pins staged artifacts,
+    and bans PRC-origin OCR backends (`RapidOCR` / Baidu PaddleOCR) unconditionally.
 
     Raises:
         DocumentIntelligenceUnavailable: the pack is not installed.
+        ValueError: caller explicitly requested a banned or unallowlisted OCR backend.
     """
+    validate_ocr_options(pdf_options)
+
     cap = capability()
     if not cap.available:
         raise DocumentIntelligenceUnavailable(cap)
 
-    from docling.document_converter import DocumentConverter
-
-    if not pdf_options and cap.artifacts is None:
-        return DocumentConverter()
-
     from docling.datamodel.base_models import InputFormat
     from docling.datamodel.pipeline_options import PdfPipelineOptions
-    from docling.document_converter import PdfFormatOption
+    from docling.document_converter import DocumentConverter, PdfFormatOption
 
     opts = PdfPipelineOptions(**pdf_options)
     if cap.artifacts is not None:
         opts.artifacts_path = str(cap.artifacts)
     opts.enable_remote_services = False
+    _strip_rapidocr_default(opts)
     return DocumentConverter(
         format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=opts)}
     )
@@ -122,25 +190,19 @@ class DoclingParser:
         return set(self._capability.extensions)
 
     def _build_converter(self) -> Any:
-        """Construct the converter once, pinned to staged artifacts when we have them.
+        """Construct the converter once, enforcing offline mode and US-origin OCR policy.
 
         Deferred rather than built in `__init__` because loading the layout model costs
         seconds and a caller that only asks `supported_extensions` should pay nothing.
         """
-        from docling.document_converter import DocumentConverter
-
-        arts = self._capability.artifacts
-        if arts is None:
-            return DocumentConverter()
-
-        # Pin every PDF pipeline to the staged artifacts so no format option can
-        # quietly resolve a remote repo.
         from docling.datamodel.base_models import InputFormat
         from docling.datamodel.pipeline_options import PdfPipelineOptions
-        from docling.document_converter import PdfFormatOption
+        from docling.document_converter import DocumentConverter, PdfFormatOption
 
-        opts = PdfPipelineOptions(artifacts_path=str(arts))
+        arts = self._capability.artifacts
+        opts = PdfPipelineOptions(artifacts_path=str(arts)) if arts is not None else PdfPipelineOptions()
         opts.enable_remote_services = False
+        _strip_rapidocr_default(opts)
         return DocumentConverter(
             format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=opts)}
         )
@@ -188,8 +250,13 @@ class DoclingParser:
         if self._converter is None:
             self._converter = self._build_converter()
 
-        result = self._converter.convert(str(path))
-        text = result.document.export_to_markdown()
+        def _convert_sync() -> tuple[str, int]:
+            result = self._converter.convert(str(path))
+            markdown = result.document.export_to_markdown()
+            page_count = len(getattr(result.document, "pages", ()) or ())
+            return markdown, page_count
+
+        text, pages = await asyncio.to_thread(_convert_sync)
 
         return ParseResult(
             text=text,
@@ -201,5 +268,5 @@ class DoclingParser:
                 "artifacts_staged": self._capability.artifacts is not None,
                 "offline_enforced": self._capability.offline_enforced,
             },
-            pages=len(getattr(result.document, "pages", ()) or ()),
+            pages=pages,
         )
