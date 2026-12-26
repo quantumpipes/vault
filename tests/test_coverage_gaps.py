@@ -410,4 +410,5 @@ class TestOllamaGaps:
         from qp_vault.membrane.screeners.ollama import OllamaScreener
 
         r = OllamaScreener._parse_response(None)  # type: ignore[arg-type]
-        assert r.risk_score == 0.0
+        assert r.risk_score == 1.0
+        assert "parse_error" in (r.flags or [])

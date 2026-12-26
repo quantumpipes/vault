@@ -553,14 +553,10 @@ class AsyncVault:
         if metadata is not None:
             _validate_metadata(metadata)
 
-        # Resolve source to text
-        # Guard against Path() on very long strings (OSError: filename too long)
+        # Only treat explicit pathlib.Path objects as filesystem paths; plain str
+        # inputs are always literal text content because probing Path(source).exists()
+        # lets untrusted strings exfiltrate host files (CRIT-04, T-1.4).
         _is_path = isinstance(source, Path)
-        if not _is_path and isinstance(source, str) and len(source) < _MAX_PATH_STRING_LENGTH:
-            try:
-                _is_path = Path(source).exists()
-            except OSError:
-                _is_path = False
         if _is_path:
             if isinstance(source, bytes):
                 raise VaultError("bytes source cannot be a path")
@@ -568,6 +564,14 @@ class AsyncVault:
             # Security: reject path traversal attempts
             if ".." in path.parts:
                 raise VaultError("Path traversal detected in source path")
+            # Pre-parse file size cap to prevent memory exhaustion before parsing
+            if self.config.max_file_size_mb is not None and path.is_file():
+                file_size_mb = path.stat().st_size / _BYTES_PER_MB
+                if file_size_mb > self.config.max_file_size_mb:
+                    raise VaultError(
+                        f"File exceeds max size of {self.config.max_file_size_mb}MB "
+                        f"({file_size_mb:.1f}MB on disk)"
+                    )
             if name is None:
                 name = path.name
             # Try parsers first
@@ -591,11 +595,19 @@ class AsyncVault:
                             name = "untitled.md"
                     else:
                         raise
-        elif isinstance(source, bytes):
+        if isinstance(source, bytes):
+            # Pre-decode size cap to prevent memory exhaustion on oversized byte buffers
+            if self.config.max_file_size_mb is not None:
+                raw_size_mb = len(source) / _BYTES_PER_MB
+                if raw_size_mb > self.config.max_file_size_mb:
+                    raise VaultError(
+                        f"Content exceeds max size of {self.config.max_file_size_mb}MB "
+                        f"({raw_size_mb:.1f}MB provided)"
+                    )
             text = source.decode("utf-8", errors="replace")
             if name is None:
                 name = "untitled"
-        else:
+        elif not _is_path:
             text = str(source)
             if name is None:
                 name = "untitled.md"
@@ -650,13 +662,16 @@ class AsyncVault:
             ),
         )
 
-        # If Membrane flagged content, mark as quarantined + suspicious
+        # If Membrane flagged content, persist quarantined + suspicious status
         if _quarantine:
             from qp_vault.protocols import ResourceUpdate
 
             await self._storage.update_resource(
                 resource.id,
-                ResourceUpdate(adversarial_status="suspicious"),
+                ResourceUpdate(
+                    status=ResourceStatus.QUARANTINED.value,
+                    adversarial_status="suspicious",
+                ),
             )
             resource = resource.model_copy(
                 update={"status": ResourceStatus.QUARANTINED, "adversarial_status": "suspicious"}
@@ -674,6 +689,52 @@ class AsyncVault:
             )
         )
         return resource
+
+    async def add_file(
+        self,
+        path: Path | str,
+        *,
+        base_dir: Path | None = None,
+        name: str | None = None,
+        trust_tier: TrustTier | str = TrustTier.WORKING,
+        classification: DataClassification | str = DataClassification.INTERNAL,
+        layer: MemoryLayer | str | None = None,
+        collection: str | None = None,
+        tags: list[str] | None = None,
+        metadata: dict[str, Any] | None = None,
+        lifecycle: Lifecycle | str = Lifecycle.ACTIVE,
+        valid_from: date | None = None,
+        valid_until: date | None = None,
+        tenant_id: str | None = None,
+    ) -> Resource:
+        """Explicitly ingest a local file after verifying path confinement.
+
+        Raises:
+            VaultError: If the path traverses outside ``base_dir`` or contains
+                ``..`` segments.
+        """
+        raw = Path(path)
+        if ".." in raw.parts:
+            raise VaultError("Path traversal detected in file path")
+        resolved = raw.resolve()
+        if base_dir is not None:
+            resolved_base = Path(base_dir).resolve()
+            if not resolved.is_relative_to(resolved_base):
+                raise VaultError(f"File path escapes allowed base_dir: {resolved_base}")
+        return await self.add(
+            resolved,
+            name=name,
+            trust_tier=trust_tier,
+            classification=classification,
+            layer=layer,
+            collection=collection,
+            tags=tags,
+            metadata=metadata,
+            lifecycle=lifecycle,
+            valid_from=valid_from,
+            valid_until=valid_until,
+            tenant_id=tenant_id,
+        )
 
     async def _fire_hook(self, event: str, **kwargs: Any) -> None:
         """Fire plugin hooks (silent on failure)."""
@@ -886,12 +947,25 @@ class AsyncVault:
         self._check_permission("update")
 
         # Verify resource exists, is in-tenant, and get content
-        self._enforce_tenant_scope(await self._resource_manager.get(resource_id))
+        resource = self._enforce_tenant_scope(await self._resource_manager.get(resource_id))
         chunks = await self._storage.get_chunks_for_resource(resource_id)
         if not chunks:
             raise VaultError(f"No content found for resource {resource_id}")
         sorted_chunks = sorted(chunks, key=lambda c: c.chunk_index)
         text = "\n\n".join(c.content for c in sorted_chunks)
+
+        # Enforce data classification before re-embedding: CONFIDENTIAL/RESTRICTED
+        # must never leave the machine because a cloud embedder would exfiltrate data.
+        if self._embedder and resource.data_classification in (
+            DataClassification.CONFIDENTIAL,
+            DataClassification.RESTRICTED,
+        ):
+            is_local = bool(getattr(self._embedder, "is_local", False))
+            if not is_local:
+                raise VaultError(
+                    f"Cannot use cloud embedder for {resource.data_classification.value} content. "
+                    "Use a local embedder (SentenceTransformerEmbedder) or NoopEmbedder."
+                )
 
         # Re-chunk
         import uuid
@@ -1525,17 +1599,22 @@ class AsyncVault:
         resource = await self.get(resource_id)
         chunks = await self._storage.get_chunks_for_resource(resource_id)
 
-        # Recompute chunk CIDs
+        # Recompute chunk CIDs bound to chunk_index
+        sorted_chunks = sorted(chunks, key=lambda c: c.chunk_index)
         failed_chunks = []
         chunk_cids = []
-        for chunk in chunks:
+        chunk_indices = []
+        for chunk in sorted_chunks:
             expected_cid = compute_cid(chunk.content)
             chunk_cids.append(expected_cid)
+            chunk_indices.append(chunk.chunk_index)
             if expected_cid != chunk.cid:
                 failed_chunks.append(chunk.cid)
 
-        # Recompute resource hash
-        computed_hash = compute_resource_hash(chunk_cids) if chunk_cids else ""
+        # Recompute resource hash bound to chunk ordering
+        computed_hash = (
+            compute_resource_hash(chunk_cids, chunk_indices=chunk_indices) if chunk_cids else ""
+        )
 
         return VerificationResult(
             resource_id=resource_id,
@@ -1547,11 +1626,19 @@ class AsyncVault:
         )
 
     async def _verify_all(self) -> VaultVerificationResult:
-        """Verify entire vault via Merkle tree."""
+        """Verify entire vault by recomputing chunk CIDs and Merkle root."""
         import time
 
         start = time.monotonic()
         all_hashes = await self._storage.get_all_hashes()
+
+        if self._locked_tenant_id is not None:
+            scoped_hashes: list[tuple[str, str]] = []
+            for resource_id, stored_hash in all_hashes:
+                resource = await self._storage.get_resource(resource_id)
+                if resource is not None and resource.tenant_id == self._locked_tenant_id:
+                    scoped_hashes.append((resource_id, stored_hash))
+            all_hashes = scoped_hashes
 
         if not all_hashes:
             return VaultVerificationResult(
@@ -1559,19 +1646,27 @@ class AsyncVault:
                 merkle_root="",
                 resource_count=0,
                 verified_count=0,
+                failed_resources=[],
                 duration_ms=0,
             )
 
-        hashes = [h for _, h in all_hashes]
-        merkle_root = compute_merkle_root(hashes)
+        failed_resources: list[VerificationResult] = []
+        verified_hashes: list[str] = []
+        for resource_id, stored_hash in all_hashes:
+            res_result = await self._verify_resource(resource_id)
+            if not res_result.passed:
+                failed_resources.append(res_result)
+            verified_hashes.append(res_result.computed_hash or stored_hash)
 
+        merkle_root = compute_merkle_root(verified_hashes)
         duration_ms = int((time.monotonic() - start) * 1000)
 
         return VaultVerificationResult(
-            passed=True,  # Full per-resource verification would be separate
+            passed=len(failed_resources) == 0,
             merkle_root=merkle_root,
             resource_count=len(all_hashes),
-            verified_count=len(all_hashes),
+            verified_count=len(all_hashes) - len(failed_resources),
+            failed_resources=failed_resources,
             duration_ms=duration_ms,
         )
 

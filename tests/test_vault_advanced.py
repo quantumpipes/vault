@@ -39,7 +39,10 @@ class TestFileAdd:
     def test_add_from_string_path(self, vault, tmp_path):
         f = tmp_path / "doc.txt"
         f.write_text("Text file content.")
-        r = vault.add(str(f))
+        # Plain str inputs stay literal text (T-1.4); explicit Path loads the file.
+        r_str = vault.add(str(f))
+        assert r_str.name == "untitled.md"
+        r = vault.add(f)
         assert r.name == "doc.txt"
 
     def test_add_from_bytes(self, vault):

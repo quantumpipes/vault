@@ -5,7 +5,7 @@
 
 Before using cryptographic operations in FIPS mode, the implementation
 must verify correct behavior against known test vectors. These tests
-run at startup or on demand.
+fail closed when required cryptographic dependencies are missing.
 
 Covers: SHA3-256 (FIPS 202), AES-256-GCM (FIPS 197), ML-KEM-768 (FIPS 203).
 """
@@ -13,10 +13,25 @@ Covers: SHA3-256 (FIPS 202), AES-256-GCM (FIPS 197), ML-KEM-768 (FIPS 203).
 from __future__ import annotations
 
 import hashlib
+from dataclasses import dataclass, field
 
 
 class FIPSKATError(Exception):
     """Raised when a FIPS Known Answer Test fails."""
+
+
+class PostQuantumUnavailableError(FIPSKATError):
+    """Raised when required post-quantum cryptography (liboqs) is missing."""
+
+
+@dataclass
+class FipsKatReport:
+    """Structured result from run_fips_self_tests."""
+
+    ok: bool
+    pq_available: bool
+    reason: str | None = None
+    results: dict[str, bool] = field(default_factory=dict)
 
 
 def run_sha3_256_kat() -> bool:
@@ -38,11 +53,14 @@ def run_aes_256_gcm_kat() -> bool:
     """FIPS 197 KAT: AES-256-GCM encrypt/decrypt roundtrip.
 
     Verifies that encryption followed by decryption returns the original plaintext.
+    Fails closed if ``cryptography`` is missing.
     """
     try:
         from qp_vault.encryption.aes_gcm import AESGCMEncryptor
-    except ImportError:
-        return True  # Skip if cryptography not installed
+    except ImportError as exc:
+        raise FIPSKATError(
+            "AES-256-GCM KAT failed: cryptography dependency is not installed"
+        ) from exc
 
     key = b"\x00" * 32  # Known key
     plaintext = b"FIPS KAT test vector"
@@ -64,13 +82,19 @@ def run_ml_kem_768_kat() -> bool:
     2. Encapsulate produces ciphertext + shared secret.
     3. Decapsulate recovers the same shared secret.
     4. Tampered ciphertext does not produce the same shared secret.
+
+    Raises:
+        PostQuantumUnavailableError: If ``liboqs-python`` is not installed.
+        FIPSKATError: If the ML-KEM-768 self-test fails.
     """
     try:
         from qp_vault.encryption.ml_kem import MLKEMKeyManager
 
         km = MLKEMKeyManager()
-    except ImportError:
-        return True  # PQ crypto (liboqs) not installed, skip (not a failure)
+    except ImportError as exc:
+        raise PostQuantumUnavailableError(
+            "liboqs_missing: ML-KEM-768 KAT cannot run without liboqs-python"
+        ) from exc
 
     # Test 1: Roundtrip
     public_key, secret_key = km.generate_keypair()
@@ -87,24 +111,63 @@ def run_ml_kem_768_kat() -> bool:
     tampered[0] ^= 0xFF
     try:
         bad_secret = km.decapsulate(bytes(tampered), secret_key)
-        if bad_secret == shared_secret_enc:
-            raise FIPSKATError(
-                "ML-KEM-768 KAT failed: tampered ciphertext produced same shared secret"
-            )
-    except Exception:
-        pass  # Expected: decapsulation should fail or produce different secret
+    except (ValueError, RuntimeError):
+        # Expected: decapsulation may reject tampered ciphertext directly
+        return True
+    if bad_secret == shared_secret_enc:
+        raise FIPSKATError(
+            "ML-KEM-768 KAT failed: tampered ciphertext produced same shared secret"
+        )
 
     return True
 
 
+def run_fips_self_tests(*, require_pq: bool = False) -> FipsKatReport:
+    """Run all FIPS Known Answer Tests and return a truthful report.
+
+    Never reports ``ok=True`` when post-quantum crypto is unavailable because
+    callers rely on this report to verify active cryptographic posture.
+
+    Args:
+        require_pq: When True, raise PostQuantumUnavailableError if liboqs is missing.
+
+    Returns:
+        FipsKatReport indicating overall status, PQ availability, and failure reason.
+    """
+    results: dict[str, bool] = {}
+    results["sha3_256"] = run_sha3_256_kat()
+    results["aes_256_gcm"] = run_aes_256_gcm_kat()
+
+    try:
+        results["ml_kem_768"] = run_ml_kem_768_kat()
+    except PostQuantumUnavailableError:
+        if require_pq:
+            raise
+        results["ml_kem_768"] = False
+        return FipsKatReport(
+            ok=False,
+            pq_available=False,
+            reason="liboqs_missing",
+            results=results,
+        )
+
+    return FipsKatReport(
+        ok=all(results.values()),
+        pq_available=True,
+        reason=None,
+        results=results,
+    )
+
+
 def run_all_kat() -> dict[str, bool]:
-    """Run all FIPS Known Answer Tests.
+    """Run all FIPS Known Answer Tests (fails closed if any dependency is missing).
 
     Returns:
         Dict mapping test name to pass/fail status.
 
     Raises:
-        FIPSKATError: If any test fails.
+        PostQuantumUnavailableError: If liboqs is not installed.
+        FIPSKATError: If any test fails or a required dependency is missing.
     """
     results: dict[str, bool] = {}
     results["sha3_256"] = run_sha3_256_kat()

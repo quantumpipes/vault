@@ -20,9 +20,9 @@ __all__ = ["AESGCMEncryptor"]
 # Conditional PQ exports (available when liboqs-python installed)
 try:
     from qp_vault.encryption.hybrid import HybridEncryptor
-    from qp_vault.encryption.ml_dsa import MLDSASigner
+    from qp_vault.encryption.ml_dsa import HybridSigner, MLDSASigner
     from qp_vault.encryption.ml_kem import MLKEMKeyManager
 
-    __all__ += ["MLKEMKeyManager", "MLDSASigner", "HybridEncryptor"]
+    __all__ += ["MLKEMKeyManager", "MLDSASigner", "HybridSigner", "HybridEncryptor"]
 except ImportError:
     pass

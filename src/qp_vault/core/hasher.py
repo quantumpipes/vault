@@ -38,15 +38,34 @@ def compute_hash(content: str | bytes) -> str:
     return hashlib.sha3_256(content).hexdigest()
 
 
-def compute_resource_hash(chunk_cids: list[str]) -> str:
-    """Compute resource hash from sorted chunk CIDs.
+def compute_resource_hash(
+    chunk_cids: list[str],
+    *,
+    chunk_indices: list[int] | None = None,
+) -> str:
+    """Compute resource hash from chunk CIDs, binding chunk_index when provided.
+
+    When ``chunk_indices`` is provided, each entry is framed as
+    ``"{idx}:{cid}"`` and ordered by ``chunk_index`` so swapping or
+    reordering chunks changes the resource hash. When omitted, preserves
+    legacy sorted CID hashing for backward compatibility.
 
     Args:
         chunk_cids: List of chunk CIDs.
+        chunk_indices: Optional parallel list of integer chunk indices.
 
     Returns:
-        SHA3-256 hash over sorted, concatenated chunk CIDs.
+        SHA3-256 hex digest over the canonical chunk sequence.
+
+    Raises:
+        ValueError: If ``chunk_indices`` length does not match ``chunk_cids``.
     """
+    if chunk_indices is not None:
+        if len(chunk_indices) != len(chunk_cids):
+            raise ValueError("chunk_indices length must match chunk_cids length")
+        paired = sorted(zip(chunk_indices, chunk_cids, strict=True), key=lambda pair: pair[0])
+        combined = "\n".join(f"{idx}:{cid}" for idx, cid in paired)
+        return compute_hash(combined)
     sorted_cids = sorted(chunk_cids)
     combined = "".join(sorted_cids)
     return compute_hash(combined)

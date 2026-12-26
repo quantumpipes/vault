@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import re
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -27,6 +28,8 @@ try:
     HAS_ASYNCPG = True
 except ImportError:
     HAS_ASYNCPG = False
+
+_logger = logging.getLogger(__name__)
 
 _SCHEMA = """
 CREATE SCHEMA IF NOT EXISTS qp_vault;
@@ -121,7 +124,29 @@ CREATE TABLE IF NOT EXISTS qp_vault.provenance (
 CREATE INDEX IF NOT EXISTS idx_provenance_resource ON qp_vault.provenance(resource_id);
 """
 
-_GRAPH_SCHEMA = """
+_RLS_DDL = """
+ALTER TABLE qp_vault.resources ENABLE ROW LEVEL SECURITY;
+ALTER TABLE qp_vault.resources FORCE ROW LEVEL SECURITY;
+ALTER TABLE qp_vault.chunks ENABLE ROW LEVEL SECURITY;
+ALTER TABLE qp_vault.chunks FORCE ROW LEVEL SECURITY;
+ALTER TABLE qp_vault.provenance ENABLE ROW LEVEL SECURITY;
+ALTER TABLE qp_vault.provenance FORCE ROW LEVEL SECURITY;
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_policies
+        WHERE schemaname = 'qp_vault' AND tablename = 'resources' AND policyname = 'tenant_isolation_resources'
+    ) THEN
+        CREATE POLICY tenant_isolation_resources ON qp_vault.resources
+            USING (tenant_id IS NULL OR tenant_id = current_setting('app.current_tenant_id', true))
+            WITH CHECK (tenant_id IS NULL OR tenant_id = current_setting('app.current_tenant_id', true));
+    END IF;
+END $$;
+"""
+
+_GRAPH_logger = logging.getLogger(__name__)
+
+_SCHEMA = """
 CREATE TABLE IF NOT EXISTS qp_vault.graph_nodes (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     tenant_id UUID NOT NULL,
@@ -300,6 +325,7 @@ WITH scored AS (
         c.section_title,
         r.name AS resource_name,
         r.trust_tier,
+        r.adversarial_status,
         r.lifecycle,
         CASE WHEN $1::vector IS NOT NULL AND c.embedding IS NOT NULL
              THEN 1 - (c.embedding <=> $1::vector)
@@ -362,6 +388,7 @@ SELECT
     c.section_title,
     r.name AS resource_name,
     r.trust_tier,
+    r.adversarial_status,
     r.lifecycle,
     COALESCE(1.0 / ($4 + vec.r), 0) + COALESCE(1.0 / ($4 + fts.r), 0) AS raw_score,
     COALESCE(1.0 / ($4 + vec.r), 0) AS vector_sim,
@@ -406,7 +433,7 @@ class PostgresBackend:
         embedding_dimensions: int = 768,
         command_timeout: float = 30.0,
         ssl: bool | str = "prefer",
-        ssl_verify: bool = False,
+        ssl_verify: bool = True,
         graph_schema: str = "qp_vault",
         rrf_enabled: bool = False,
         rrf_k: int = 60,
@@ -518,13 +545,15 @@ class PostgresBackend:
         elif ssl_mode == "prefer":
             # Try SSL first, fall back to plaintext on rejection
             ssl_context = _ssl.create_default_context()
-            ssl_context.check_hostname = False
-            ssl_context.verify_mode = _ssl.CERT_NONE
+            if not self._ssl_verify:
+                ssl_context.check_hostname = False
+                ssl_context.verify_mode = _ssl.CERT_NONE
             pool_kwargs["ssl"] = ssl_context
             try:
                 return await asyncpg.create_pool(self._dsn, **pool_kwargs)
-            except Exception:
-                # SSL rejected; retry without
+            except Exception as exc:
+                # SSL rejected in prefer mode; log and retry without TLS
+                _logger.warning("PostgreSQL SSL connection failed in prefer mode, retrying plaintext: %s", type(exc).__name__)
                 pool_kwargs.pop("ssl", None)
 
         return await asyncpg.create_pool(self._dsn, **pool_kwargs)
@@ -541,6 +570,7 @@ class PostgresBackend:
                 await conn.execute(_TRGM_INDEX)
             with contextlib.suppress(Exception):
                 await conn.execute(_FTS_DDL)
+            await conn.execute(_RLS_DDL)
             gs = self._graph_schema
             graph_ddl = _GRAPH_SCHEMA.replace("qp_vault.", f"{gs}.")
             await conn.execute(graph_ddl)
@@ -682,7 +712,9 @@ class PostgresBackend:
             "name",
             "trust_tier",
             "data_classification",
+            "status",
             "lifecycle",
+            "adversarial_status",
             "valid_from",
             "valid_until",
             "supersedes",
@@ -691,7 +723,7 @@ class PostgresBackend:
             val = getattr(updates, field, None)
             if val is not None:
                 sets.append(f"{field} = ${idx}")
-                params.append(val)
+                params.append(_enum_val(val))
                 idx += 1
 
         if updates.tags is not None:
@@ -783,11 +815,15 @@ class PostgresBackend:
         # Build parameterized filter conditions (no string interpolation).
         # Legacy binds $1-$6, so filters start at $7. RRF binds a compact
         # $1-$4 (emb, text, top_k, rrf_k), so its filters start at $5.
-        extra_conditions: list[str] = []
+        extra_conditions: list[str] = ["r.status != 'quarantined'"]
         extra_params: list[Any] = []
         param_idx = 5 if self._rrf_enabled else 7
 
         if query.filters:
+            if query.filters.tenant_id:
+                extra_conditions.append(f"r.tenant_id = ${param_idx}")
+                extra_params.append(query.filters.tenant_id)
+                param_idx += 1
             if query.filters.trust_tier:
                 extra_conditions.append(f"r.trust_tier = ${param_idx}")
                 extra_params.append(query.filters.trust_tier)
@@ -842,6 +878,7 @@ class PostgresBackend:
                     vector_similarity=float(row["vector_sim"]),
                     text_rank=float(row["text_rank"]),
                     trust_tier=TrustTier(row["trust_tier"]),
+                    adversarial_status=row.get("adversarial_status", "unverified"),
                     cid=row["chunk_cid"],
                     lifecycle=row["lifecycle"],
                     relevance=float(row["raw_score"]),

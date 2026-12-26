@@ -73,7 +73,8 @@ class TestOllamaScreenerUnit:
         from qp_vault.membrane.screeners.ollama import OllamaScreener
 
         result = OllamaScreener._parse_response("not json {{{")
-        assert result.risk_score == 0.0
+        assert result.risk_score == 1.0
+        assert "parse_error" in (result.flags or [])
 
     @pytest.mark.asyncio
     async def test_screen_without_httpx(self) -> None:

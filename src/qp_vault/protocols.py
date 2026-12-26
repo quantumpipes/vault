@@ -39,6 +39,7 @@ class ResourceUpdate:
     name: str | None = None
     trust_tier: str | None = None
     data_classification: str | None = None
+    status: str | None = None
     tags: list[str] | None = None
     metadata: dict[str, Any] | None = None
     lifecycle: str | None = None

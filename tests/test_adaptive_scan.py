@@ -186,8 +186,9 @@ class TestOllamaScreenerParsing:
         from qp_vault.membrane.screeners.ollama import OllamaScreener
 
         result = OllamaScreener._parse_response("not json at all")
-        assert result.risk_score == 0.0
+        assert result.risk_score == 1.0
         assert "not valid JSON" in result.reasoning
+        assert "parse_error" in (result.flags or [])
 
     def test_parse_clamps_risk_score(self):
         from qp_vault.membrane.screeners.ollama import OllamaScreener
@@ -201,17 +202,17 @@ class TestOllamaScreenerParsing:
     def test_parse_handles_missing_fields(self):
         from qp_vault.membrane.screeners.ollama import OllamaScreener
 
+        # Missing risk_score fails closed with risk_score=1.0
         result = OllamaScreener._parse_response("{}")
-        assert result.risk_score == 0.0
-        assert result.reasoning == ""
-        assert result.flags == []
+        assert result.risk_score == 1.0
+        assert "parse_error" in (result.flags or [])
 
     def test_parse_handles_wrong_types(self):
         from qp_vault.membrane.screeners.ollama import OllamaScreener
 
         result = OllamaScreener._parse_response('{"risk_score": "high", "flags": "bad"}')
-        assert result.risk_score == 0.0
-        assert result.flags == []
+        assert result.risk_score == 1.0
+        assert "parse_error" in (result.flags or [])
 
 
 class TestPipelineIntegration:

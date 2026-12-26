@@ -457,6 +457,7 @@ class SQLiteBackend:
             "name",
             "trust_tier",
             "data_classification",
+            "status",
             "lifecycle",
             "adversarial_status",
             "valid_from",
@@ -467,7 +468,7 @@ class SQLiteBackend:
             val = getattr(updates, field_name, None)
             if val is not None:
                 sets.append(f"{field_name} = ?")
-                params.append(val)
+                params.append(_enum_val(val))
 
         if updates.tags is not None:
             sets.append("tags = ?")

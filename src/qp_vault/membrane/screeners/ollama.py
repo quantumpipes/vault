@@ -12,6 +12,7 @@ Requires: pip install httpx (included in qp-vault[dev])
 from __future__ import annotations
 
 import json
+import math
 from typing import Any
 
 from qp_vault.protocols import ScreeningResult
@@ -76,9 +77,11 @@ class OllamaScreener:
         try:
             import httpx
         except ImportError:
+            # Fail closed when screening cannot run because unscreened content could be hostile.
             return ScreeningResult(
-                risk_score=0.0,
-                reasoning="httpx not installed, screening skipped",
+                risk_score=1.0,
+                reasoning="httpx not installed; screening failed closed",
+                flags=["screening_unavailable"],
             )
 
         prompt = f"<document>\n{content}\n</document>"
@@ -108,21 +111,39 @@ class OllamaScreener:
 
     @staticmethod
     def _parse_response(raw: str) -> ScreeningResult:
-        """Parse LLM JSON response into ScreeningResult.
+        """Parse LLM JSON response into ScreeningResult (fail-closed).
 
-        Handles malformed responses gracefully (returns safe defaults).
+        Malformed JSON, non-object payloads, or missing/invalid risk_score
+        values return risk_score=1.0 with flag 'parse_error' so an attacker
+        cannot bypass screening by breaking the model's JSON output.
         """
         try:
             parsed = json.loads(raw)
         except (json.JSONDecodeError, TypeError):
             return ScreeningResult(
-                risk_score=0.0,
-                reasoning="LLM response was not valid JSON",
+                risk_score=1.0,
+                reasoning="LLM response was not valid JSON; failing closed",
+                flags=["parse_error"],
             )
 
-        risk_score = parsed.get("risk_score", 0.0)
-        if not isinstance(risk_score, (int, float)):
-            risk_score = 0.0
+        if not isinstance(parsed, dict):
+            return ScreeningResult(
+                risk_score=1.0,
+                reasoning="LLM response was not a JSON object; failing closed",
+                flags=["parse_error"],
+            )
+
+        risk_score = parsed.get("risk_score")
+        if (
+            isinstance(risk_score, bool)
+            or not isinstance(risk_score, (int, float))
+            or not math.isfinite(float(risk_score))
+        ):
+            return ScreeningResult(
+                risk_score=1.0,
+                reasoning="LLM response missing valid numeric risk_score; failing closed",
+                flags=["parse_error"],
+            )
         risk_score = max(0.0, min(1.0, float(risk_score)))
 
         reasoning = str(parsed.get("reasoning", ""))

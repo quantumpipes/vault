@@ -136,7 +136,7 @@ def create_vault_router(
     import logging
 
     from qp_vault.exceptions import LifecycleError, StorageError, VaultError
-    from qp_vault.rbac import check_permission
+    from qp_vault.rbac import Role, check_permission
 
     _logger = logging.getLogger("qp_vault.api")
 
@@ -181,6 +181,32 @@ def create_vault_router(
 
         return _dep
 
+    def _require_canonical_admin(trust_tier: str | None, role: Any) -> None:
+        """Gate trust_tier='canonical' on Role.ADMIN when boundary RBAC is active."""
+        if trust_tier is None or trust_tier.strip().lower() != "canonical":
+            return
+        if role_resolver is None:
+            return
+        try:
+            role_enum = Role(role) if isinstance(role, str) else role
+        except ValueError as e:
+            raise HTTPException(status_code=403, detail=str(e)) from e
+        if role_enum != Role.ADMIN:
+            raise HTTPException(
+                status_code=403,
+                detail="Setting trust_tier='canonical' requires admin role",
+            )
+
+    def _role_dep() -> Callable[..., Any]:
+        """Return role_resolver dependency when active, or an async None provider."""
+        if role_resolver is None:
+
+            async def _no_role() -> None:
+                return None
+
+            return _no_role
+        return role_resolver
+
     router = APIRouter(tags=["vault"])
 
     def _handle_error(e: Exception) -> HTTPException:
@@ -198,7 +224,11 @@ def create_vault_router(
         return HTTPException(status_code=500, detail="Internal server error")
 
     @router.post("/resources", dependencies=[Depends(_guard("add"))])
-    async def add_resource(req: AddResourceRequest) -> dict[str, Any]:
+    async def add_resource(
+        req: AddResourceRequest,
+        role: Any = Depends(_role_dep()),
+    ) -> dict[str, Any]:
+        _require_canonical_admin(req.trust_tier, role)
         resource = await vault.add(
             req.content,
             name=req.name,
@@ -252,7 +282,12 @@ def create_vault_router(
         return {"data": resource.model_dump(), "meta": {}}
 
     @router.put("/resources/{resource_id}", dependencies=[Depends(_guard("update"))])
-    async def update_resource(resource_id: str, req: UpdateResourceRequest) -> dict[str, Any]:
+    async def update_resource(
+        resource_id: str,
+        req: UpdateResourceRequest,
+        role: Any = Depends(_role_dep()),
+    ) -> dict[str, Any]:
+        _require_canonical_admin(req.trust_tier, role)
         try:
             resource = await vault.update(
                 resource_id,
@@ -408,11 +443,15 @@ def create_vault_router(
         return {"data": [r.model_dump() for r in results], "meta": {"total": len(results)}}
 
     @router.post("/batch", dependencies=[Depends(_guard("add_batch"))])
-    async def add_batch(req: dict[str, Any]) -> dict[str, Any]:
+    async def add_batch(
+        req: dict[str, Any],
+        role: Any = Depends(_role_dep()),
+    ) -> dict[str, Any]:
         sources = req.get("sources", [])
         if len(sources) > 100:
             raise HTTPException(status_code=400, detail="Batch limited to 100 items")
         trust_tier = req.get("trust_tier", "working")
+        _require_canonical_admin(trust_tier, role)
         tenant_id = req.get("tenant_id")
         resources = await vault.add_batch(
             [s.get("content", "") if isinstance(s, dict) else s for s in sources],

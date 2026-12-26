@@ -164,10 +164,13 @@ class ResourceManager:
             for chunk, emb in zip(chunks, embeddings, strict=False):
                 chunk.embedding = emb
 
-        # Compute resource-level hash from chunk CIDs
+        # Compute resource-level hash from chunk CIDs bound to chunk_index
         chunk_cids = [c.cid for c in chunks]
+        chunk_indices = [c.chunk_index for c in chunks]
         content_hash = (
-            compute_resource_hash(chunk_cids) if chunk_cids else compute_cid(text).split("/")[-1]
+            compute_resource_hash(chunk_cids, chunk_indices=chunk_indices)
+            if chunk_cids
+            else compute_cid(text).split("/")[-1]
         )
         resource_cid = f"vault://sha3-256/{content_hash}"
 
